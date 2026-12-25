@@ -213,7 +213,7 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         if not self.auth_cookie:
             raise expired
         if self._renewal_unconfirmed:
-            self._renewal_failed(expired, f"renewed session rejected: {expired}")
+            raise self._renewal_failed(expired, f"renewed session rejected: {expired}")
         now = dt_util.utcnow()
         if self._last_refresh_attempt and now - self._last_refresh_attempt < _REFRESH_RETRY_AFTER:
             raise UpdateFailed(f"{expired} Session renewal will be retried.") from expired
@@ -227,7 +227,7 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         self._renewal_path = result.path
         if result.error:
             # A login page alone is not final: it has been seen to pass on a later try.
-            self._renewal_failed(expired, result.error)
+            raise self._renewal_failed(expired, result.error)
         jar = parse_cookie_header(result.eats_cookie)
         for name in _EPHEMERAL_COOKIE_NAMES:
             jar.pop(name, None)
@@ -241,7 +241,7 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         self._persist_cookies()
 
     def _renewal_failed(self, expired, error):
-        """Count a failed renewal, then raise: retry later or, after too many, reauth."""
+        """Count a failed renewal; return what to raise: a retry or, after too many, a reauth."""
         self._renewal_unconfirmed = False
         self._refresh_failures += 1
         self._record_renewal(False, error)
@@ -250,8 +250,8 @@ class UberEatsCoordinator(DataUpdateCoordinator):
             self._refresh_failures, _MAX_REFRESH_FAILURES, error,
         )
         if self._refresh_failures >= _MAX_REFRESH_FAILURES:
-            raise expired
-        raise UpdateFailed(f"{expired} Session renewal will be retried.") from expired
+            return expired
+        return UpdateFailed(f"{expired} Session renewal will be retried.")
 
     def _session_accepted(self):
         """Uber answered with this session: end a renewal or a failure streak."""
@@ -286,7 +286,7 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         try:
             return await self._async_fetch_data()
         except SessionExpired as err:
-            self._renewal_failed(err, f"renewed session rejected: {err}")
+            raise self._renewal_failed(err, f"renewed session rejected: {err}")
 
     async def _async_fetch_data(self):
         # Systematically poll user profile on every update to detect changes

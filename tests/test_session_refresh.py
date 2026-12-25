@@ -19,6 +19,7 @@ from yarl import URL
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "custom_components", "uber_eats"))
 import session_refresh as sr  # noqa: E402
 
+HOME = {"guest_sid": False, "loop": False}  # odd ubereats.com behaviour
 AUTH_LOGGED_IN = {"csid": "CSID/1="}  # the csid auth.uber.com currently accepts
 REFRESH_SHOWS_LOGIN = {"on": False}  # auth.uber.com answers refresh=true with its login page
 
@@ -40,6 +41,8 @@ def eats_app(port):
 
     async def root(request):
         if "_sid" in request.query:
+            if HOME["loop"]:
+                raise web.HTTPFound(str(request.rel_url))
             assert request.cookies.get("state") == "S1", "state cookie from hop 1 missing"
             resp = web.HTTPFound(f"http://www.ubereats.com:{port}/feed")
             resp.set_cookie("sid", "EATS-NEW", domain="ubereats.com")
@@ -50,7 +53,10 @@ def eats_app(port):
             resp = web.HTTPFound(f"http://auth.uber.com:{port}/v2/?state=S1&refresh=true")
             resp.set_cookie("state", "S1", domain="www.ubereats.com", max_age=900)
             raise resp
-        return web.Response(text="home")
+        resp = web.Response(text="home")
+        if HOME["guest_sid"]:
+            resp.set_cookie("sid", "GUEST", domain="ubereats.com")
+        return resp
 
     async def feed(request):
         resp = web.Response(text="feed")
@@ -156,6 +162,21 @@ async def main():
         r = await sr.async_refresh_session(expired_cookie, auth_cookie, headers)
         assert r.eats_cookie is None and r.error.count("login page") == 2, r
         print("ok: both paths on the login page ->", r.error)
+
+        # 6. A sid handed out without an auth.uber.com login is a guest's, not a renewal.
+        HOME["guest_sid"] = True
+        r = await sr.async_refresh_session(eats_cookie, auth_cookie, headers)
+        assert r.eats_cookie is None and r.error, r
+        HOME["guest_sid"] = False
+        print("ok: a guest sid is not a renewal")
+
+        # 7. The error text must not carry the `_sid` token of the redirect URL.
+        AUTH_LOGGED_IN["csid"] = "CSID/1="
+        REFRESH_SHOWS_LOGIN["on"] = False
+        HOME["loop"] = True
+        r = await sr.async_refresh_session(expired_cookie, auth_cookie, headers)
+        assert "TooManyRedirects" in r.error and "_sid" not in r.error, r.error
+        print("ok: no redirect URL in the error ->", r.error)
     finally:
         sr.aiohttp.ClientSession = real_session
         await runner.cleanup()

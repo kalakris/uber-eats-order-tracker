@@ -130,13 +130,15 @@ async def async_refresh_session(
                         break
                     outcomes.append(f"{start.path}: never reached auth.uber.com (hops {hops}, status {resp.status})")
             except Exception as err:  # network errors, too many redirects
-                outcomes.append(f"{start.path}: {type(err).__name__}: {err}")
+                # Not str(err): it can hold a redirect URL, and the last hop's carries `_sid`.
+                outcomes.append(f"{start.path}: {type(err).__name__}")
 
     auth_out = {**auth_in, **_read(jar, AUTH_URL)}
     eats_out = {**eats_in, **_read(jar, EATS_URL)}
 
     # The new sid is the success test: a non-200 after the `_sid` hop does not undo it.
-    if eats_out.get("sid") != eats_in.get("sid"):
+    # A new sid without an auth.uber.com hop would be a logged-out visitor's.
+    if path and eats_out.get("sid") != eats_in.get("sid"):
         error = None
     elif path:
         error = "the redirect chain did not issue a new ubereats.com sid"
