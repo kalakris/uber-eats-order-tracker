@@ -39,7 +39,12 @@ from .const import (
     DEFAULT_TTS_VOLUME,
     DEFAULT_TTS_INTERVAL_MINUTES,
 )
-from .session_refresh import async_refresh_session, format_cookie_header, parse_cookie_header
+from .session_refresh import (
+    async_refresh_session,
+    format_cookie_header,
+    parse_cookie_header,
+    session_expired_message,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,8 +62,6 @@ _DURABLE_COOKIE_NAMES = (
 _EPHEMERAL_COOKIE_NAMES = ("__cf_bm",)
 
 
-# Uber answers an expired sid with HTTP 200 and this message, not a 401.
-_SESSION_EXPIRED_MESSAGES = ("NO_USER_UUID",)
 # Do not hammer auth.uber.com if a renewal keeps failing.
 _REFRESH_RETRY_AFTER = timedelta(minutes=30)
 # Failed renewals (network, Cloudflare) before giving up and asking for a new login.
@@ -89,15 +92,14 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         self._last_refresh_attempt = None
         self._refresh_failures = 0
         self._renewal_path = None
+        self._renewal_unconfirmed = False  # renewed, but Uber has not accepted the new sid yet
         # Restarts and setup retries build a new coordinator: carry the failure
         # streak and the retry limiter over from the last recorded attempt.
         entry = hass.config_entries.async_get_entry(entry_id)
         last = (entry.data.get(CONF_LAST_RENEWAL) if entry else None) or {}
-        last_at = dt_util.parse_datetime(last.get("at") or "") if last else None
-        # A streak whose last attempt is over six hours old belongs to an earlier expiry.
-        if last_at and not last.get("ok") and dt_util.utcnow() - last_at < _REFRESH_RETRY_AFTER * 12:
+        if last and not last.get("ok"):
             self._refresh_failures = int(last.get("failures") or 0)
-            self._last_refresh_attempt = last_at
+            self._last_refresh_attempt = dt_util.parse_datetime(last.get("at") or "")
         self.hass = hass
         self._order_history = []  # Per-account history
         self._previous_data = None  # Set on first update
@@ -175,24 +177,25 @@ class UberEatsCoordinator(DataUpdateCoordinator):
             return
 
         self.full_cookie = "; ".join(f"{key}={value}" for key, value in jar.items())
-        try:
-            self._persist_cookies()
-        except Exception as err:
-            _LOGGER.debug("Failed to persist rotated cookies: %s", err)
+        self._persist_cookies()
 
     def _persist_cookies(self, renewal=None):
         entry = self.hass.config_entries.async_get_entry(self.entry_id)
-        if entry:
-            data = {
-                **entry.data,
-                CONF_SID: self.sid,
-                CONF_SESSION_ID: self.session_id,
-                CONF_FULL_COOKIE: self.full_cookie,
-                CONF_AUTH_COOKIE: self.auth_cookie,
-            }
-            if renewal is not None:
-                data[CONF_LAST_RENEWAL] = renewal
+        if not entry:
+            return
+        data = {
+            **entry.data,
+            CONF_SID: self.sid,
+            CONF_SESSION_ID: self.session_id,
+            CONF_FULL_COOKIE: self.full_cookie,
+            CONF_AUTH_COOKIE: self.auth_cookie,
+        }
+        if renewal is not None:
+            data[CONF_LAST_RENEWAL] = renewal
+        try:
             self.hass.config_entries.async_update_entry(entry, data=data)
+        except Exception as err:
+            _LOGGER.error("Failed to persist Uber cookies: %s", err)
 
     def _abort_reauth_flows(self):
         """Close a reauth prompt that an earlier failed renewal left open."""
@@ -201,16 +204,19 @@ class UberEatsCoordinator(DataUpdateCoordinator):
             for flow in entry.async_get_active_flows(self.hass, {SOURCE_REAUTH}):
                 self.hass.config_entries.flow.async_abort(flow["flow_id"])
 
-    async def _async_refresh_session(self):
+    async def _async_refresh_session(self, expired):
         """Renew the ubereats.com session from the auth.uber.com login.
 
-        Returns "ok", "retry" (worth another try later) or "reauth" (needs the user).
+        Raises UpdateFailed when it is worth another try later (that keeps polling),
+        or `expired` itself when only the user can help (that starts a reauth).
         """
         if not self.auth_cookie:
-            return "reauth"
+            raise expired
+        if self._renewal_unconfirmed:
+            self._renewal_failed(expired, f"renewed session rejected: {expired}")
         now = dt_util.utcnow()
         if self._last_refresh_attempt and now - self._last_refresh_attempt < _REFRESH_RETRY_AFTER:
-            return "retry"
+            raise UpdateFailed(f"{expired} Session renewal will be retried.") from expired
         self._last_refresh_attempt = now
 
         result = await async_refresh_session(
@@ -218,41 +224,25 @@ class UberEatsCoordinator(DataUpdateCoordinator):
         )
         # csid rotates even on a failed renewal; losing it would end the auth login.
         self.auth_cookie = result.auth_cookie
-        if result.eats_cookie:
-            jar = parse_cookie_header(result.eats_cookie)
-            for name in _EPHEMERAL_COOKIE_NAMES:
-                jar.pop(name, None)
-            self.full_cookie = format_cookie_header(jar)
-            self.sid = jar.get("sid", self.sid)
-            self.session_id = jar.get("uev2.id.session", self.session_id)
-            self._ephemeral_cookies = {}
-            self._consecutive_auth_failures = 0
         self._renewal_path = result.path
         if result.error:
             # A login page alone is not final: it has been seen to pass on a later try.
-            return self._record_renewal_failure(result.error)
-        try:
-            self._persist_cookies()
-        except Exception as err:
-            _LOGGER.error("Failed to persist renewed Uber cookies: %s", err)
-        return "ok"
+            self._renewal_failed(expired, result.error)
+        jar = parse_cookie_header(result.eats_cookie)
+        for name in _EPHEMERAL_COOKIE_NAMES:
+            jar.pop(name, None)
+        self.full_cookie = format_cookie_header(jar)
+        self.sid = jar.get("sid", self.sid)
+        self.session_id = jar.get("uev2.id.session", self.session_id)
+        self._ephemeral_cookies = {}
+        self._consecutive_auth_failures = 0
+        self._renewal_unconfirmed = True
+        # Before the next fetch: a stop in between must not lose the rotated csid.
+        self._persist_cookies()
 
-    def _record_renewal(self, ok, error=None):
-        # Kept in the entry so the last outcome can be checked without debug logs.
-        renewal = {
-            "at": (self._last_refresh_attempt or dt_util.utcnow()).isoformat(),
-            "ok": ok,
-            "path": self._renewal_path,
-            "error": error,
-            "failures": self._refresh_failures,
-        }
-        try:
-            self._persist_cookies(renewal)
-        except Exception as err:
-            _LOGGER.error("Failed to persist renewed Uber cookies: %s", err)
-
-    def _record_renewal_failure(self, error):
-        """Count a failed renewal; return "retry" or, after too many, "reauth"."""
+    def _renewal_failed(self, expired, error):
+        """Count a failed renewal, then raise: retry later or, after too many, reauth."""
+        self._renewal_unconfirmed = False
         self._refresh_failures += 1
         self._record_renewal(False, error)
         _LOGGER.warning(
@@ -260,35 +250,43 @@ class UberEatsCoordinator(DataUpdateCoordinator):
             self._refresh_failures, _MAX_REFRESH_FAILURES, error,
         )
         if self._refresh_failures >= _MAX_REFRESH_FAILURES:
-            return "reauth"
-        return "retry"
+            raise expired
+        raise UpdateFailed(f"{expired} Session renewal will be retried.") from expired
+
+    def _session_accepted(self):
+        """Uber answered with this session: end a renewal or a failure streak."""
+        if not self._renewal_unconfirmed and not self._refresh_failures:
+            return
+        renewed = self._renewal_unconfirmed
+        self._renewal_unconfirmed = False
+        self._refresh_failures = 0
+        self._record_renewal(renewed, None if renewed else "session recovered without a renewal")
+        if renewed:
+            _LOGGER.info("Renewed the Uber Eats session via %s", self._renewal_path)
+        try:
+            self._abort_reauth_flows()
+        except Exception as err:
+            _LOGGER.warning("Could not close the Uber Eats reauth prompt: %s", err)
+
+    def _record_renewal(self, ok, error):
+        # Kept in the entry so the last outcome can be checked without debug logs.
+        self._persist_cookies({
+            "at": self._last_refresh_attempt.isoformat() if self._last_refresh_attempt else None,
+            "ok": ok,
+            "path": self._renewal_path,
+            "error": error,
+            "failures": self._refresh_failures,
+        })
 
     async def _async_update_data(self):
         try:
             return await self._async_fetch_data()
         except SessionExpired as err:
-            outcome = await self._async_refresh_session()
-            if outcome == "reauth":
-                raise
-            if outcome == "retry":
-                # UpdateFailed keeps polling; ConfigEntryAuthFailed would stop it for good.
-                raise UpdateFailed(f"{err} Session renewal will be retried.") from err
-            _LOGGER.debug("Retrying after session renewal (was: %s)", err)
-            try:
-                data = await self._async_fetch_data()
-            except SessionExpired as again:
-                # The new cookies were not accepted after all.
-                if self._record_renewal_failure(f"renewed session rejected: {again}") == "reauth":
-                    raise
-                raise UpdateFailed(f"{again} Session renewal will be retried.") from again
-            self._refresh_failures = 0
-            self._record_renewal(True)
-            _LOGGER.info("Renewed the Uber Eats session via %s", self._renewal_path)
-            try:
-                self._abort_reauth_flows()
-            except Exception as reauth_err:
-                _LOGGER.warning("Could not close the Uber Eats reauth prompt: %s", reauth_err)
-            return data
+            await self._async_refresh_session(err)
+        try:
+            return await self._async_fetch_data()
+        except SessionExpired as err:
+            self._renewal_failed(err, f"renewed session rejected: {err}")
 
     async def _async_fetch_data(self):
         # Systematically poll user profile on every update to detect changes
@@ -354,12 +352,10 @@ class UberEatsCoordinator(DataUpdateCoordinator):
                     data = await resp.json()
                     
                     # Check for auth errors in response body
-                    if data.get("status") == "failure":
-                        error_msg = (data.get("data") or {}).get("message", "")
-                        if error_msg in _SESSION_EXPIRED_MESSAGES:
-                            raise SessionExpired(
-                                f"Session expired ({error_msg}). Please reconfigure with new cookies."
-                            )
+                    if expired := session_expired_message(data):
+                        raise SessionExpired(
+                            f"Session expired ({expired}). Please reconfigure with new cookies."
+                        )
                     if "error" in data:
                         error_code = data.get("error", {}).get("code", "")
                         if error_code in ("UNAUTHORIZED", "SESSION_EXPIRED", "INVALID_TOKEN"):
@@ -367,6 +363,9 @@ class UberEatsCoordinator(DataUpdateCoordinator):
                                 f"Authentication error: {error_code}"
                             )
                     
+                    if data.get("status") != "failure":
+                        self._session_accepted()
+
                     raw_orders = data.get("data", {}).get("orders", [])
                     current_data = self._default_data()
 

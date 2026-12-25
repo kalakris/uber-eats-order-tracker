@@ -22,7 +22,7 @@ from .const import (
     ENDPOINT_GET_USER,
     HEADERS_TEMPLATE,
 )
-from .session_refresh import auth_cookie_problem
+from .session_refresh import auth_cookie_problem, session_expired_message
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -183,7 +183,7 @@ async def _validate_credentials(hass, sid: str, session_id: str, time_zone: str)
                     _LOGGER.debug("getActiveOrdersV1 returned status %s", resp.status)
                     return False
                 data = await resp.json()
-                if "data" not in data:
+                if "data" not in data or session_expired_message(data):
                     return False
             
             # Test 2: getPastOrdersV1
@@ -195,7 +195,7 @@ async def _validate_credentials(hass, sid: str, session_id: str, time_zone: str)
                     _LOGGER.debug("getPastOrdersV1 returned status %s", resp.status)
                     return False
                 data = await resp.json()
-                if "data" not in data:
+                if "data" not in data or session_expired_message(data):
                     return False
             
             return True

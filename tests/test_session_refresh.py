@@ -7,7 +7,6 @@ ubereats.com -> auth.uber.com (may rotate sid/csid) -> ubereats.com/?_sid=...
 Run: python3 tests/test_session_refresh.py
 """
 import asyncio
-import functools
 import os
 import socket
 import sys
@@ -108,11 +107,13 @@ async def main():
     sr.EATS_URL = URL(f"http://www.ubereats.com:{port}/")
     sr.AUTH_URL = URL(f"http://auth.uber.com:{port}/")
     real_session = aiohttp.ClientSession
-    sr.aiohttp.ClientSession = functools.partial(
-        real_session, connector=aiohttp.TCPConnector(resolver=LocalResolver())
+    # A session closes its connector, so each one gets its own.
+    sr.aiohttp.ClientSession = lambda **kwargs: real_session(
+        connector=aiohttp.TCPConnector(resolver=LocalResolver()), **kwargs
     )
     headers = {"User-Agent": "test"}
     eats_cookie = "sid=EATS-OLD; smeta=EATS-SMETA-OLD; uev2.id.session=SESSION-OLD; _ga=keep"
+    expired_cookie = eats_cookie.replace("EATS-OLD", "EATS-EXPIRED")
     auth_cookie = "sid=AUTH/SID+1=; csid=CSID/1=; smeta=AUTH-SMETA-1; udi-id=keep"
 
     try:
@@ -128,9 +129,6 @@ async def main():
         print("ok: renewal")
 
         # 2. The old csid was rotated away: login page, error, auth cookies still returned.
-        sr.aiohttp.ClientSession = functools.partial(
-            real_session, connector=aiohttp.TCPConnector(resolver=LocalResolver())
-        )
         r = await sr.async_refresh_session(eats_cookie, auth_cookie, headers)
         assert r.eats_cookie is None and "login page" in r.error, r
         assert sr.parse_cookie_header(r.auth_cookie)["csid"] == "CSID/1="
@@ -139,10 +137,7 @@ async def main():
         # 3. An expired sid: the home page itself starts the refresh=true chain.
         AUTH_LOGGED_IN["csid"] = "CSID/1="
         hits.clear()
-        sr.aiohttp.ClientSession = functools.partial(
-            real_session, connector=aiohttp.TCPConnector(resolver=LocalResolver())
-        )
-        r = await sr.async_refresh_session(eats_cookie.replace("EATS-OLD", "EATS-EXPIRED"), auth_cookie, headers)
+        r = await sr.async_refresh_session(expired_cookie, auth_cookie, headers)
         assert r.error is None, r.error
         assert hits == ["/", "/v2/", "/", "/feed"], hits
         print("ok: home page refresh=true chain")
@@ -151,21 +146,15 @@ async def main():
         AUTH_LOGGED_IN["csid"] = "CSID/1="
         REFRESH_SHOWS_LOGIN["on"] = True
         hits.clear()
-        sr.aiohttp.ClientSession = functools.partial(
-            real_session, connector=aiohttp.TCPConnector(resolver=LocalResolver())
-        )
-        r = await sr.async_refresh_session(eats_cookie.replace("EATS-OLD", "EATS-EXPIRED"), auth_cookie, headers)
+        r = await sr.async_refresh_session(expired_cookie, auth_cookie, headers)
         assert r.error is None and r.path == "/login-redirect/", r
         assert hits == ["/", "/v2/", "/login-redirect/", "/v2/", "/", "/feed"], hits
         print("ok: login page on refresh=true falls back to /login-redirect/")
 
-        # 5. Both paths show a login page: the only case flagged as login_expired.
+        # 5. Both paths show a login page: the error names each.
         AUTH_LOGGED_IN["csid"] = "SOMETHING-ELSE"
-        sr.aiohttp.ClientSession = functools.partial(
-            real_session, connector=aiohttp.TCPConnector(resolver=LocalResolver())
-        )
-        r = await sr.async_refresh_session(eats_cookie.replace("EATS-OLD", "EATS-EXPIRED"), auth_cookie, headers)
-        assert r.eats_cookie is None and r.login_expired, r
+        r = await sr.async_refresh_session(expired_cookie, auth_cookie, headers)
+        assert r.eats_cookie is None and r.error.count("login page") == 2, r
         print("ok: both paths on the login page ->", r.error)
     finally:
         sr.aiohttp.ClientSession = real_session

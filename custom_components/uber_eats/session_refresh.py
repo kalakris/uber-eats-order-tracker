@@ -28,9 +28,7 @@ LOGIN_REDIRECT_URL = URL("https://www.ubereats.com/login-redirect/")
 # Cookies auth.uber.com scopes to its own host; the rest of the login lives on .uber.com.
 _AUTH_HOST_ONLY = ("csid",)
 
-
-class SessionRefreshError(Exception):
-    """The redirect chain did not produce a new ubereats.com session."""
+_SESSION_EXPIRED_MESSAGES = ("NO_USER_UUID",)
 
 
 @dataclass
@@ -38,8 +36,15 @@ class RefreshResult:
     eats_cookie: str | None  # None when the renewal failed
     auth_cookie: str  # always returned: csid may have rotated either way
     error: str | None = None
-    login_expired: bool = False  # every start URL ended on the auth.uber.com login page
     path: str | None = None  # the start URL that worked
+
+
+def session_expired_message(body: dict) -> str | None:
+    """Uber answers an expired sid with HTTP 200 and this failure body, not a 401."""
+    if body.get("status") != "failure":
+        return None
+    message = (body.get("data") or {}).get("message")
+    return message if message in _SESSION_EXPIRED_MESSAGES else None
 
 
 def parse_cookie_header(header: str | None) -> dict[str, str]:
@@ -99,7 +104,6 @@ async def async_refresh_session(
         "Accept-Language": "en-US,en;q=0.9",
     }
     outcomes = []  # one line per start URL, for the error message
-    login_pages = 0
     path = None
     async with aiohttp.ClientSession(cookie_jar=jar) as session:
         # The home page first: with an expired sid it sends a browser through
@@ -119,7 +123,6 @@ async def async_refresh_session(
                     hops = [str(r.url.host) for r in resp.history] + [str(resp.url.host)]
                     _LOGGER.debug("Session refresh from %s: %s -> %s", start.path, hops, resp.status)
                     if resp.url.host == AUTH_URL.host:
-                        login_pages += 1
                         outcomes.append(f"{start.path}: auth.uber.com login page")
                         continue
                     if any(r.url.host == AUTH_URL.host for r in resp.history):
@@ -129,23 +132,20 @@ async def async_refresh_session(
             except Exception as err:  # network errors, too many redirects
                 outcomes.append(f"{start.path}: {type(err).__name__}: {err}")
 
-    error = None if path else "; ".join(outcomes)
-    login_expired = login_pages == len(outcomes) == 2
-
     auth_out = {**auth_in, **_read(jar, AUTH_URL)}
     eats_out = {**eats_in, **_read(jar, EATS_URL)}
 
     # The new sid is the success test: a non-200 after the `_sid` hop does not undo it.
     if eats_out.get("sid") != eats_in.get("sid"):
         error = None
-        login_expired = False
-    elif error is None:
+    elif path:
         error = "the redirect chain did not issue a new ubereats.com sid"
+    else:
+        error = "; ".join(outcomes)
 
     return RefreshResult(
         eats_cookie=None if error else format_cookie_header(eats_out),
         auth_cookie=format_cookie_header(auth_out),
         error=error,
-        login_expired=login_expired,
         path=path,
     )
